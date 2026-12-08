@@ -37,7 +37,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def _set_mtime(path: Path, age_seconds: int) -> None:
+def _set_mtime(path: Path, age_seconds: float) -> None:
     when = time.time() - age_seconds
     os.utime(path, (when, when))
 
@@ -109,10 +109,18 @@ def _add_worktree(
     if locked:
         _git(wt, "worktree", "lock", str(wt))
 
-    # Backdate the directory itself; git's own plumbing files would race the
-    # reaper's own git status/rev-parse calls if mtimes were touched after.
-    _set_mtime(wt, age_days * DAY)
+    _backdate(wt, age_days)
     return wt
+
+
+def _backdate(wt: Path, age_days: float) -> None:
+    """Age the directory and the worktree's own HEAD, index and reflog, which
+    the reaper reads as its last activity."""
+    gitdir = Path(_git(wt, "rev-parse", "--absolute-git-dir").stdout.strip())
+    for f in (gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"):
+        if f.exists():
+            _set_mtime(f, age_days * DAY)
+    _set_mtime(wt, age_days * DAY)
 
 
 PRUNE_STUB = """#!/bin/sh
@@ -188,7 +196,7 @@ def _archive_refs(repo: Path) -> list[str]:
     ],
 )
 def test_archives_then_removes_abandoned_work(
-    tmp_path: Path, name: str, kwargs: dict, path: str, content: str
+    tmp_path: Path, name: str, kwargs: dict[str, bool], path: str, content: str
 ) -> None:
     """Uncommitted edits, untracked files and unpushed commits used to keep a
     worktree forever; now they land in an archive ref and the checkout goes."""
@@ -228,6 +236,7 @@ def test_keeps_worktree_whose_changed_file_is_recent(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert wt.exists()
     assert _archive_refs(repo) == []
+    assert "a changed file is under" in result.stdout
 
 
 def test_keeps_worktree_holding_ignored_env_file(tmp_path: Path) -> None:
@@ -300,7 +309,9 @@ def test_every_repo_in_claude_json_is_swept_once(tmp_path: Path) -> None:
     repo, _origin = _make_repo(tmp_path)
     other, _other_origin = _make_repo(tmp_path / "other")
     (other / "sub").mkdir()
-    not_a_repo = tmp_path / "plain"
+    # A plain directory, like ~ or ~/Downloads, that jq's sorted keys visit
+    # before `other`: git fails on it, and the sweep must go on past it.
+    not_a_repo = tmp_path / "a-plain"
     not_a_repo.mkdir()
     wt = _add_worktree(other, _gb_wt_root(tmp_path), "other-clean-old")
     claude_json = tmp_path / "claude.json"
@@ -308,8 +319,6 @@ def test_every_repo_in_claude_json_is_swept_once(tmp_path: Path) -> None:
         json.dumps(
             {
                 "projects": {
-                    # A plain directory, like ~ or ~/Downloads, listed first:
-                    # git fails on it, and the sweep must go on past it.
                     str(not_a_repo): {},
                     str(other): {},
                     str(other / "sub"): {},
@@ -319,11 +328,153 @@ def test_every_repo_in_claude_json_is_swept_once(tmp_path: Path) -> None:
         )
     )
 
-    result = _run(tmp_path, repo, extra_env={"DISK_HYGIENE_CLAUDE_JSON": str(claude_json)})
+    env = {"DISK_HYGIENE_CLAUDE_JSON": str(claude_json)}
+    # Each repo visit logs one prune line under --dry-run, so this counts
+    # visits: `other` and `other/sub` must fold into one.
+    dry = _run(tmp_path, repo, extra_args=("--dry-run",), extra_env=env)
+    visits = [
+        line for line in dry.stdout.splitlines()
+        if "skipping git worktree prune in" in line and line.endswith("/other/dotfiles")
+    ]
+    assert len(visits) == 1, dry.stdout
+
+    result = _run(tmp_path, repo, extra_env=env)
     assert result.returncode == 0, result.stderr
     assert not wt.exists(), result.stdout
-    assert result.stdout.count(f"removed {wt}") == 1, result.stdout
     assert "done" in result.stdout
+
+
+def test_keeps_worktree_with_a_recent_commit(tmp_path: Path) -> None:
+    """A commit leaves the tree clean and the directory mtime old; the
+    worktree's own reflog still shows the session is live."""
+    repo, _origin = _make_repo(tmp_path)
+    wt = _add_worktree(repo, _wt_root(tmp_path), "just-committed", local_commit=True, pushed=False)
+    reflog = Path(_git(wt, "rev-parse", "--absolute-git-dir").stdout.strip()) / "logs" / "HEAD"
+    os.utime(reflog, None)
+
+    result = _run(tmp_path, repo)
+    assert result.returncode == 0, result.stderr
+    assert wt.exists()
+    assert _archive_refs(repo) == []
+    assert "modified 0d ago" in result.stdout
+
+
+def _ignore_in_repo(repo: Path, pattern: str) -> None:
+    (repo / ".gitignore").write_text(pattern + "\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore")
+    _git(repo, "push", "origin", "main")
+
+
+def test_keeps_worktree_holding_nested_env_file(tmp_path: Path) -> None:
+    repo, _origin = _make_repo(tmp_path)
+    _ignore_in_repo(repo, ".env")
+    wt = _add_worktree(repo, _wt_root(tmp_path), "nested-env")
+    (wt / "sub").mkdir()
+    (wt / "sub" / ".env").write_text("SECRET=1\n")
+    _backdate(wt, 10)
+
+    result = _run(tmp_path, repo)
+    assert result.returncode == 0, result.stderr
+    assert (wt / "sub" / ".env").read_text() == "SECRET=1\n"
+    assert "gitignored .env" in result.stdout
+
+
+def test_build_output_goes_without_an_archive(tmp_path: Path) -> None:
+    """node_modules, ignored by the repo's own tracked .gitignore, is
+    regenerable: a clean pushed worktree holding it is simply removed."""
+    repo, _origin = _make_repo(tmp_path)
+    _ignore_in_repo(repo, "node_modules/")
+    wt = _add_worktree(repo, _wt_root(tmp_path), "has-deps")
+    (wt / "node_modules").mkdir()
+    (wt / "node_modules" / "x.js").write_bytes(b"x" * 4_000_000)
+    _backdate(wt, 10)
+
+    result = _run(tmp_path, repo)
+    assert result.returncode == 0, result.stderr
+    assert not wt.exists(), result.stdout
+    assert _archive_refs(repo) == []
+
+
+def test_archives_small_locally_ignored_file(tmp_path: Path) -> None:
+    """A file ignored only by info/exclude is a person's, not build output:
+    it rides in the archive before the checkout goes."""
+    repo, _origin = _make_repo(tmp_path)
+    exclude = Path(_git(repo, "rev-parse", "--git-common-dir").stdout.strip())
+    exclude = (repo / exclude if not exclude.is_absolute() else exclude) / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text("notes.txt\nbig.bin\n")
+    wt = _add_worktree(repo, _wt_root(tmp_path), "has-notes")
+    (wt / "notes.txt").write_text("remember this\n")
+    _backdate(wt, 10)
+
+    result = _run(tmp_path, repo)
+    assert result.returncode == 0, result.stderr
+    assert not wt.exists(), result.stdout
+    refs = _archive_refs(repo)
+    assert len(refs) == 1, refs
+    assert _git(repo, "show", f"{refs[0]}:notes.txt").stdout == "remember this\n"
+
+    big_wt = _add_worktree(repo, _wt_root(tmp_path), "has-big")
+    (big_wt / "big.bin").write_bytes(b"x" * 2_000_000)
+    _backdate(big_wt, 10)
+    result = _run(tmp_path, repo)
+    assert big_wt.exists()
+    assert "ignored files that are not build output" in result.stdout
+
+
+def test_keeps_worktree_whose_archive_would_drop_a_nested_repo(tmp_path: Path) -> None:
+    """An untracked directory holding its own .git archives as a bare
+    gitlink, without its files: the archive is refused and nothing deleted."""
+    repo, _origin = _make_repo(tmp_path)
+    wt = _add_worktree(repo, _wt_root(tmp_path), "nested-repo")
+    nested = wt / "vendor"
+    nested.mkdir()
+    _git(nested, "init", "-b", "main")
+    (nested / "work.txt").write_text("only copy\n")
+    _git(nested, "add", "work.txt")
+    _git(nested, "commit", "-m", "only copy")
+    for f in nested.rglob("*"):
+        _set_mtime(f, 10 * DAY)
+    _set_mtime(nested, 10 * DAY)
+    _backdate(wt, 10)
+
+    result = _run(tmp_path, repo)
+    assert result.returncode == 0, result.stderr
+    assert (nested / "work.txt").read_text() == "only copy\n"
+    assert _archive_refs(repo) == []
+    assert "archiving failed" in result.stdout
+
+
+def _repo_with_submodule(tmp_path: Path) -> Path:
+    repo, _origin = _make_repo(tmp_path)
+    _sub_clone, sub_origin = _make_repo(tmp_path / "sub-src")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_origin), "sub")
+    _git(repo, "commit", "-m", "add submodule")
+    _git(repo, "push", "origin", "main")
+    return repo
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_submodule_checkout_guards_removal(tmp_path: Path, dirty: bool) -> None:
+    """git refuses a worktree holding a submodule without --force; the reaper
+    forces only when the populated submodule holds no work of its own."""
+    repo = _repo_with_submodule(tmp_path)
+    wt = _add_worktree(repo, _wt_root(tmp_path), "with-sub")
+    _git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+    if dirty:
+        (wt / "sub" / "wip.txt").write_text("unsaved\n")
+        _set_mtime(wt / "sub" / "wip.txt", 10 * DAY)
+    _set_mtime(wt / "sub", 10 * DAY)
+    _backdate(wt, 10)
+
+    result = _run(tmp_path, repo)
+    assert result.returncode == 0, result.stderr
+    if dirty:
+        assert (wt / "sub" / "wip.txt").read_text() == "unsaved\n"
+        assert "a submodule checkout in it holds" in result.stdout
+    else:
+        assert not wt.exists(), result.stdout
 
 
 def test_repo_absent_from_claude_json_is_not_swept(tmp_path: Path) -> None:

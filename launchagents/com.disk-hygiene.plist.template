@@ -18,11 +18,13 @@
 
     <!-- launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, where none
          of uv, pnpm, brew, pre-commit, limactl or jq live. The script skips a
-         tool it cannot find, so without this every prune silently no-ops. -->
+         tool it cannot find, so without this every prune silently no-ops.
+         pnpm is a `#!/usr/bin/env node` script; node comes from mise's
+         shims. -->
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>__HOME__/.local/bin:__HOME__/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     </dict>
 
     <key>StartCalendarInterval</key>

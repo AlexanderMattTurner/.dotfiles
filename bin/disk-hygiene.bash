@@ -140,12 +140,20 @@ reap_worktree() {
         return 0
     fi
 
-    local mtime age
+    # A commit leaves the tree clean and the directory's mtime unmoved, so
+    # the newest of the worktree's own HEAD, index and reflog counts too.
+    # Read before `git status` below, which rewrites the index.
+    local mtime age gitdir f m
     mtime="$(mtime_of "$wt")"
     if [[ -z "$mtime" ]]; then
         log "skip $label: cannot stat mtime"
         return 0
     fi
+    gitdir="$(sed -n 's/^gitdir: //p' "$wt/.git" 2>/dev/null)"
+    for f in HEAD index logs/HEAD; do
+        m="$(mtime_of "$gitdir/$f")" || continue
+        [[ -n "$m" ]] && ((m > mtime)) && mtime="$m"
+    done
     age=$((NOW - mtime))
     if ((age < STALE_SECS)); then
         log "skip $label: modified $((age / 86400))d ago, under ${STALE_DAYS}d"
@@ -171,22 +179,58 @@ reap_worktree() {
         return 0
     fi
 
-    # A .env-style file is a person's local data and is gitignored, so the
-    # archive below cannot hold it. Never delete one.
-    if [[ -n "$(git -C "$wt" ls-files --others --ignored --exclude-standard -- ':(glob)**/.env' ':(glob)**/.env.*' 2>/dev/null)" ]]; then
+    # A .env-style file is a person's local data, often a secret: never
+    # archived into git objects, never deleted. A failed listing keeps the
+    # worktree too.
+    local envs
+    envs="$(git -C "$wt" ls-files --others --ignored --exclude-standard -- ':(glob)**/.env' ':(glob)**/.env.*' ':(glob)**/.envrc')" || {
+        log "skip $label: cannot list its ignored files"
+        return 0
+    }
+    if [[ -n "$envs" ]]; then
         log "skip $label: holds a gitignored .env file"
         return 0
     fi
 
-    # Abandoned edits and commits no remote branch holds are archived as one
-    # commit under refs/archive/worktrees/, then the checkout is removed. Its
-    # .venv/node_modules are gitignored, so the archive stays small.
+    # Every removal below passes --force, which deletes populated submodule
+    # checkouts — and `ignore = all` (dotfiles' agent-glovebox) hides their
+    # changes from the status above. The archive does not hold them either.
+    if nested_checkout_holds_work "$wt"; then
+        log "skip $label: a submodule checkout in it holds unpushed or uncommitted work"
+        return 0
+    fi
+
+    # Ignored files the repo's own tracked .gitignore calls build output
+    # (.venv, node_modules, caches) are regenerable and go with the checkout.
+    # Any other ignored file (global excludes, info/exclude, an untracked
+    # .gitignore) is a person's data: archived when small, else kept.
+    local keep_list kib=0 entry k
+    keep_list="$(mktemp)"
+    local_ignored "$wt" >"$keep_list" || {
+        rm -f "$keep_list"
+        log "skip $label: cannot classify its ignored files"
+        return 0
+    }
+    while IFS= read -r entry; do
+        k="$(du -sk "$wt/$entry" 2>/dev/null | cut -f1)"
+        kib=$((kib + ${k:-999999}))
+    done <"$keep_list"
+    if ((kib > 1024)); then
+        rm -f "$keep_list"
+        log "skip $label: holds ${kib}KiB of ignored files that are not build output"
+        return 0
+    fi
+
+    # Abandoned edits, kept ignored files and commits no remote branch holds
+    # are archived as one commit under refs/archive/worktrees/, then the
+    # checkout is removed.
     local needs_archive=false
-    if [[ -n "$status" || -z "$(git -C "$repo" branch -r --contains "$head" 2>/dev/null)" ]]; then
+    if [[ -n "$status" || -s "$keep_list" || -z "$(git -C "$repo" branch -r --contains "$head" 2>/dev/null)" ]]; then
         needs_archive=true
     fi
 
     if $DRY_RUN; then
+        rm -f "$keep_list"
         if $needs_archive; then
             log "would archive and remove $label"
         else
@@ -197,10 +241,12 @@ reap_worktree() {
 
     if $needs_archive; then
         local ref
-        ref="$(archive_worktree "$repo" "$wt" "$head")" || {
-            log "skip $label: archiving its changes failed"
+        ref="$(archive_worktree "$repo" "$wt" "$head" "$keep_list")" || {
+            rm -f "$keep_list"
+            log "skip $label: archiving failed (a nested repo, or the ref exists)"
             return 0
         }
+        rm -f "$keep_list"
         if git -C "$repo" worktree remove --force "$wt" 2>/dev/null; then
             log "archived to $ref and removed $label (restore: git -C $repo worktree add <dir> $ref)"
         else
@@ -208,12 +254,57 @@ reap_worktree() {
         fi
         return 0
     fi
+    rm -f "$keep_list"
 
-    if git -C "$repo" worktree remove "$wt" 2>/dev/null; then
+    # --force because git refuses any worktree holding a submodule without
+    # it; the status, ignored-file and submodule checks above are the guard.
+    if git -C "$repo" worktree remove --force "$wt" 2>/dev/null; then
         log "removed $label"
     else
         log "skip $label: git worktree remove failed"
     fi
+}
+
+# local_ignored <wt> — prints, one per line, each ignored path in WT (an
+# ignored directory as one entry) that no TRACKED .gitignore names as build
+# output. Fails when git cannot list them.
+local_ignored() {
+    local wt="$1" list src num pat path
+    list="$(mktemp)"
+    git -C "$wt" ls-files --others --ignored --exclude-standard --directory -z >"$list" || {
+        rm -f "$list"
+        return 1
+    }
+    while IFS= read -r -d '' src && IFS= read -r -d '' num && IFS= read -r -d '' pat && IFS= read -r -d '' path; do
+        : "$num"
+        if [[ "$(basename "$src")" == .gitignore && "$src" != /* ]] &&
+            git -C "$wt" ls-files --error-unmatch -- ":(literal)$src" >/dev/null 2>&1; then
+            # A tracked rule can still name editor or local-config files.
+            case "$pat" in
+            .idea* | .vscode* | *.local | *.local.*) ;;
+            *) continue ;;
+            esac
+        fi
+        printf '%s\n' "$path"
+    done < <(git -C "$wt" check-ignore -v -n -z --stdin <"$list" 2>/dev/null || true)
+    rm -f "$list"
+}
+
+# nested_checkout_holds_work <wt> — true when a populated submodule in WT
+# (at any depth) has uncommitted or untracked files, a stash, a HEAD no remote
+# branch contains, or local-branch commits no remote has. A git failure
+# counts as work, so the worktree stays.
+nested_checkout_holds_work() {
+    local wt="$1" sub dir
+    while IFS= read -r sub; do
+        [[ -n "$sub" ]] || continue
+        dir="$wt/$sub"
+        [[ -z "$(git -C "$dir" status --porcelain 2>&1)" ]] || return 0
+        [[ -z "$(git -C "$dir" stash list 2>&1)" ]] || return 0
+        [[ -z "$(git -C "$dir" log --branches --not --remotes -1 --format=%H 2>&1)" ]] || return 0
+        [[ -n "$(git -C "$dir" branch -r --contains HEAD 2>/dev/null)" ]] || return 0
+    done < <(git -C "$wt" submodule foreach --quiet --recursive 'printf "%s\n" "$displaypath"' 2>/dev/null || echo "<submodule listing failed>")
+    return 1
 }
 
 # changed_since_cutoff <wt> — true when a modified or untracked file in WT
@@ -221,26 +312,44 @@ reap_worktree() {
 changed_since_cutoff() {
     local wt="$1" entry m
     while IFS= read -r -d '' entry; do
+        # A rename or copy carries its source path as one more NUL field.
+        case "$entry" in R* | C*) IFS= read -r -d '' _ || true ;; esac
         m="$(mtime_of "$wt/${entry:3}")" || continue
         [[ -n "$m" ]] && ((NOW - m < STALE_SECS)) && return 0
     done < <(git -C "$wt" status --porcelain -z --untracked-files=all 2>/dev/null)
     return 1
 }
 
-# archive_worktree <repo> <wt> <head> — commits WT's tracked edits and
-# untracked, non-ignored files on top of HEAD through a scratch index (the
-# worktree's own index and files stay untouched), points
-# refs/archive/worktrees/<name>-<stamp> at it, and prints that ref.
+# add_kept_ignored <idx> <wt> <keep_list> — force-adds each path listed in
+# KEEP_LIST to the scratch index IDX.
+add_kept_ignored() {
+    local idx="$1" wt="$2" entry
+    while IFS= read -r entry; do
+        GIT_INDEX_FILE="$idx" git -C "$wt" add -f -- ":(literal)$entry" || return 1
+    done <"$3"
+}
+
+# archive_worktree <repo> <wt> <head> <keep_list> — commits WT's tracked
+# edits, untracked files and the ignored paths in KEEP_LIST on top of HEAD
+# through a scratch index (the worktree's own index and files stay
+# untouched), creates refs/archive/worktrees/<id>-<stamp> at it, and prints
+# that ref. <id> is the worktree's admin-dir name, unique within the repo,
+# and the ref is only ever created, never moved. Fails when the archive
+# would record a nested repository as a bare gitlink, losing its files.
 archive_worktree() {
-    local repo="$1" wt="$2" head="$3" idx tree commit ref
+    local repo="$1" wt="$2" head="$3" idx tree added commit ref id
+    id="$(basename "$(git -C "$wt" rev-parse --git-dir)")" || return 1
+    ref="refs/archive/worktrees/$id-$(date +%Y%m%d%H%M%S)"
     idx="$(mktemp)"
-    ref="refs/archive/worktrees/$(basename "$wt")-$(date +%Y%m%d%H%M%S)"
     if GIT_INDEX_FILE="$idx" git -C "$wt" read-tree "$head" &&
         GIT_INDEX_FILE="$idx" git -C "$wt" add -A . &&
+        add_kept_ignored "$idx" "$wt" "$4" &&
         tree="$(GIT_INDEX_FILE="$idx" git -C "$wt" write-tree)" &&
+        added="$(git -C "$wt" diff-tree -r --diff-filter=A "$head" "$tree")" &&
+        ! grep -q '^:000000 160000 ' <<<"$added" &&
         commit="$(git -C "$wt" -c user.name=disk-hygiene -c user.email=disk-hygiene@localhost \
             commit-tree "$tree" -p "$head" -m "disk-hygiene: archive of abandoned worktree $wt")" &&
-        git -C "$repo" update-ref "$ref" "$commit"; then
+        git -C "$repo" update-ref "$ref" "$commit" ""; then
         rm -f "$idx"
         printf '%s\n' "$ref"
         return 0
@@ -293,6 +402,13 @@ candidate_repos() {
 SEEN_REPOS=""
 while IFS= read -r project; do
     [[ -n "$project" && -d "$project" ]] || continue
+    # macOS privacy (TCC) hides ~/Downloads, ~/Documents and ~/Desktop from
+    # a LaunchAgent's /bin/bash unless it has Full Disk Access; say so
+    # rather than silently sweeping less.
+    if ! ls "$project" >/dev/null 2>&1; then
+        log "skip $project: cannot read it (macOS privacy: give /bin/bash Full Disk Access to sweep it)"
+        continue
+    fi
     # Most project paths (~, ~/Downloads) are no repo: git fails, and under
     # pipefail + set -e a bare assignment would end the whole script there.
     main="$(git -C "$project" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')" || continue

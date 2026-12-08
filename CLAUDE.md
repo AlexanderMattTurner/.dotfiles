@@ -261,11 +261,19 @@ runs `uv cache prune`, `pnpm store prune`, `brew cleanup --prune=all`,
 each failure logged and non-fatal), then reaps worktrees under
 `/tmp/claude-worktrees/*` and `*/.claude/worktrees/*` in every repo listed
 under `projects` in `~/.claude.json` (plus this repo and `agent-glovebox`)
-— once one is unlocked, holds no gitignored `.env`, and neither it nor any
-changed file in it was touched for 7+ days. A worktree with uncommitted
-edits, untracked files or a `HEAD` no remote branch holds is first archived
-as one commit under `refs/archive/worktrees/<name>-<stamp>` in its repo
-(restore with `git worktree add <dir> <ref>`), then force-removed. Agents
+— once one is unlocked, holds no gitignored `.env`/`.envrc`, no populated
+submodule with work of its own, and neither its directory, its git HEAD,
+index or reflog, nor any changed file was touched for 7+ days. Ignored
+files a *tracked* `.gitignore` names (`.venv`, `node_modules`, caches) are
+build output and go with it; any other ignored file is a person's data —
+kept in the archive if under 1MiB in total, else the worktree stays. A
+worktree with uncommitted edits, untracked files, such data or a `HEAD` no
+remote branch holds is first archived as one commit under
+`refs/archive/worktrees/<id>-<stamp>` in its repo (create-only; restore
+with `git worktree add <dir> <ref>`), then force-removed; an archive that
+would hold a nested repo as a bare gitlink is refused. A LaunchAgent's
+`/bin/bash` cannot read `~/Downloads`, `~/Documents` or `~/Desktop` without
+Full Disk Access, so repos there are logged as skipped. Agents
 abandon edits routinely: by 2026-12-06, 79 stale worktrees in
 `agent-glovebox` held 55GiB, most kept by an earlier clean-only rule — and
 the agent was never installed, because the checkout sat on a deleted branch
