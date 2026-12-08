@@ -16,6 +16,15 @@
         <string>__DOTFILES_DIR__/bin/disk-hygiene.bash</string>
     </array>
 
+    <!-- launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, where none
+         of uv, pnpm, brew, pre-commit, limactl or jq live. The script skips a
+         tool it cannot find, so without this every prune silently no-ops. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
     <key>StartCalendarInterval</key>
     <dict>
         <key>Weekday</key>

@@ -8,6 +8,7 @@ on 2026-10-04 the machine filled to 99% full because nothing ran the
 prunes doctor only used to name.
 """
 
+import json
 import os
 import stat
 import subprocess
@@ -173,39 +174,76 @@ def test_removes_clean_old_pushed_worktree(tmp_path: Path) -> None:
     assert str(wt) not in _worktree_paths(repo)
 
 
-def test_keeps_worktree_with_untracked_file(tmp_path: Path) -> None:
+def _archive_refs(repo: Path) -> list[str]:
+    out = _git(repo, "for-each-ref", "--format=%(refname)", "refs/archive/worktrees/").stdout
+    return out.split()
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs", "path", "content"),
+    [
+        ("untracked", {"untracked": True}, "scratch.txt", "junk\n"),
+        ("tracked-change", {"dirty_change": True}, "README.md", "dirty\n"),
+        ("unpushed", {"local_commit": True, "pushed": False}, "README.md", "changed\n"),
+    ],
+)
+def test_archives_then_removes_abandoned_work(
+    tmp_path: Path, name: str, kwargs: dict, path: str, content: str
+) -> None:
+    """Uncommitted edits, untracked files and unpushed commits used to keep a
+    worktree forever; now they land in an archive ref and the checkout goes."""
     repo, _origin = _make_repo(tmp_path)
-    wt_root = _wt_root(tmp_path)
-    wt = _add_worktree(repo, wt_root, "untracked", untracked=True)
+    wt = _add_worktree(repo, _wt_root(tmp_path), name, **kwargs)
+    for f in wt.rglob("*"):
+        if ".git" not in f.parts:
+            _set_mtime(f, 10 * DAY)
+
+    result = _run(tmp_path, repo)
+    assert result.returncode == 0, result.stderr
+    assert not wt.exists(), result.stdout
+    refs = _archive_refs(repo)
+    assert len(refs) == 1 and f"/{name}-" in refs[0], refs
+    assert _git(repo, "show", f"{refs[0]}:{path}").stdout == content
+
+
+def test_dry_run_neither_archives_nor_removes(tmp_path: Path) -> None:
+    repo, _origin = _make_repo(tmp_path)
+    wt = _add_worktree(repo, _wt_root(tmp_path), "dirty", dirty_change=True)
+    _set_mtime(wt / "README.md", 10 * DAY)
+
+    result = _run(tmp_path, repo, extra_args=("--dry-run",))
+    assert result.returncode == 0, result.stderr
+    assert wt.exists()
+    assert _archive_refs(repo) == []
+    assert "would archive and remove" in result.stdout
+
+
+def test_keeps_worktree_whose_changed_file_is_recent(tmp_path: Path) -> None:
+    """The directory is old but an edit inside it is fresh: still in use."""
+    repo, _origin = _make_repo(tmp_path)
+    wt = _add_worktree(repo, _wt_root(tmp_path), "fresh-edit", dirty_change=True)
+    _set_mtime(wt / "README.md", 1 * DAY)
 
     result = _run(tmp_path, repo)
     assert result.returncode == 0, result.stderr
     assert wt.exists()
-    assert str(wt) in _worktree_paths(repo)
+    assert _archive_refs(repo) == []
 
 
-def test_keeps_worktree_with_tracked_change(tmp_path: Path) -> None:
+def test_keeps_worktree_holding_ignored_env_file(tmp_path: Path) -> None:
     repo, _origin = _make_repo(tmp_path)
-    wt_root = _wt_root(tmp_path)
-    wt = _add_worktree(repo, wt_root, "tracked-change", dirty_change=True)
+    (repo / ".gitignore").write_text(".env\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore env")
+    _git(repo, "push", "origin", "main")
+    wt = _add_worktree(repo, _wt_root(tmp_path), "has-env")
+    (wt / ".env").write_text("SECRET=1\n")
+    _set_mtime(wt, 10 * DAY)
 
     result = _run(tmp_path, repo)
     assert result.returncode == 0, result.stderr
-    assert wt.exists()
-
-
-def test_keeps_worktree_with_unpushed_head(tmp_path: Path) -> None:
-    repo, _origin = _make_repo(tmp_path)
-    wt_root = _wt_root(tmp_path)
-    # A clean-but-unpushed commit: local_commit commits so the working tree
-    # is clean, pushed=False leaves that commit unreachable from any remote
-    # branch (otherwise its HEAD would equal the already-pushed initial
-    # commit and pass the "contained in a remote branch" check by accident).
-    wt = _add_worktree(repo, wt_root, "unpushed", local_commit=True, pushed=False)
-
-    result = _run(tmp_path, repo)
-    assert result.returncode == 0, result.stderr
-    assert wt.exists()
+    assert (wt / ".env").read_text() == "SECRET=1\n"
+    assert "gitignored .env" in result.stdout
 
 
 def test_keeps_locked_worktree(tmp_path: Path) -> None:
@@ -253,6 +291,51 @@ def test_both_repos_are_swept(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert not dotfiles_wt.exists()
     assert not gb_wt.exists()
+
+
+def test_every_repo_in_claude_json_is_swept_once(tmp_path: Path) -> None:
+    """System-wide: a repo Claude Code has opened is swept even though it is
+    neither dotfiles nor agent-glovebox, and two project paths in one repo
+    (its root and a subdirectory) sweep it once."""
+    repo, _origin = _make_repo(tmp_path)
+    other, _other_origin = _make_repo(tmp_path / "other")
+    (other / "sub").mkdir()
+    not_a_repo = tmp_path / "plain"
+    not_a_repo.mkdir()
+    wt = _add_worktree(other, _gb_wt_root(tmp_path), "other-clean-old")
+    claude_json = tmp_path / "claude.json"
+    claude_json.write_text(
+        json.dumps(
+            {
+                "projects": {
+                    # A plain directory, like ~ or ~/Downloads, listed first:
+                    # git fails on it, and the sweep must go on past it.
+                    str(not_a_repo): {},
+                    str(other): {},
+                    str(other / "sub"): {},
+                    str(tmp_path / "deleted"): {},
+                }
+            }
+        )
+    )
+
+    result = _run(tmp_path, repo, extra_env={"DISK_HYGIENE_CLAUDE_JSON": str(claude_json)})
+    assert result.returncode == 0, result.stderr
+    assert not wt.exists(), result.stdout
+    assert result.stdout.count(f"removed {wt}") == 1, result.stdout
+    assert "done" in result.stdout
+
+
+def test_repo_absent_from_claude_json_is_not_swept(tmp_path: Path) -> None:
+    repo, _origin = _make_repo(tmp_path)
+    other, _other_origin = _make_repo(tmp_path / "other")
+    wt = _add_worktree(other, _gb_wt_root(tmp_path), "unlisted")
+    claude_json = tmp_path / "claude.json"
+    claude_json.write_text(json.dumps({"projects": {}}))
+
+    result = _run(tmp_path, repo, extra_env={"DISK_HYGIENE_CLAUDE_JSON": str(claude_json)})
+    assert result.returncode == 0, result.stderr
+    assert wt.exists()
 
 
 # ── prune tool stubs ─────────────────────────────────────────────────────────

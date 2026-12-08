@@ -102,12 +102,16 @@ fi
 # ── Stale AI-agent worktree reaper ──────────────────────────────────────────
 #
 # AI agent sessions (Claude Code, glovebox) create git worktrees under
-# /tmp/claude-worktrees/* and under <repo>/.claude/worktrees/* for
-# dotfiles and agent-glovebox. A session that ends without cleaning up
-# leaves one behind forever — each holds a full .venv/node_modules checkout,
-# so a handful silently eats several GiB. A worktree is removed only when it
-# is safe to lose: unlocked, no uncommitted or untracked changes, its HEAD is
-# already on some remote branch, and it has sat untouched for a week.
+# /tmp/claude-worktrees/* and under <repo>/.claude/worktrees/* in every repo
+# Claude Code has opened. A session that ends without cleaning up leaves one
+# behind forever — each holds a full .venv/node_modules checkout, so they
+# silently ate 55GiB by 2026-12-06. A worktree is reaped once it is unlocked,
+# holds no gitignored .env file, and neither it nor any changed file in it
+# has been touched for a week. One with uncommitted edits, untracked files or
+# commits no remote branch holds is first archived to a commit under
+# refs/archive/worktrees/ in its repo; a clean, pushed one is just removed.
+# Agents abandon edits routinely, so skipping those (as this did before)
+# left most stale worktrees in place.
 STALE_DAYS="${DISK_HYGIENE_STALE_DAYS:-7}"
 STALE_SECS=$((STALE_DAYS * 86400))
 NOW="$(date +%s)"
@@ -153,25 +157,55 @@ reap_worktree() {
         log "skip $label: git status failed"
         return 0
     }
-    if [[ -n "$status" ]]; then
-        log "skip $label: uncommitted or untracked changes"
-        return 0
-    fi
 
     local head
     head="$(git -C "$wt" rev-parse HEAD 2>/dev/null)" || {
         log "skip $label: cannot resolve HEAD"
         return 0
     }
-    local remote_branches
-    remote_branches="$(git -C "$repo" branch -r --contains "$head" 2>/dev/null)"
-    if [[ -z "$remote_branches" ]]; then
-        log "skip $label: HEAD not contained in any remote-tracking branch"
+
+    # The directory's own mtime misses an edit in a subdirectory, so a dirty
+    # tree is fresh if any changed file is.
+    if [[ -n "$status" ]] && changed_since_cutoff "$wt"; then
+        log "skip $label: a changed file is under ${STALE_DAYS}d old"
         return 0
     fi
 
+    # A .env-style file is a person's local data and is gitignored, so the
+    # archive below cannot hold it. Never delete one.
+    if [[ -n "$(git -C "$wt" ls-files --others --ignored --exclude-standard -- ':(glob)**/.env' ':(glob)**/.env.*' 2>/dev/null)" ]]; then
+        log "skip $label: holds a gitignored .env file"
+        return 0
+    fi
+
+    # Abandoned edits and commits no remote branch holds are archived as one
+    # commit under refs/archive/worktrees/, then the checkout is removed. Its
+    # .venv/node_modules are gitignored, so the archive stays small.
+    local needs_archive=false
+    if [[ -n "$status" || -z "$(git -C "$repo" branch -r --contains "$head" 2>/dev/null)" ]]; then
+        needs_archive=true
+    fi
+
     if $DRY_RUN; then
-        log "would remove $label"
+        if $needs_archive; then
+            log "would archive and remove $label"
+        else
+            log "would remove $label"
+        fi
+        return 0
+    fi
+
+    if $needs_archive; then
+        local ref
+        ref="$(archive_worktree "$repo" "$wt" "$head")" || {
+            log "skip $label: archiving its changes failed"
+            return 0
+        }
+        if git -C "$repo" worktree remove --force "$wt" 2>/dev/null; then
+            log "archived to $ref and removed $label (restore: git -C $repo worktree add <dir> $ref)"
+        else
+            log "skip $label: git worktree remove failed (archived to $ref)"
+        fi
         return 0
     fi
 
@@ -181,6 +215,39 @@ reap_worktree() {
         log "skip $label: git worktree remove failed"
     fi
 }
+
+# changed_since_cutoff <wt> — true when a modified or untracked file in WT
+# was written within STALE_DAYS.
+changed_since_cutoff() {
+    local wt="$1" entry m
+    while IFS= read -r -d '' entry; do
+        m="$(mtime_of "$wt/${entry:3}")" || continue
+        [[ -n "$m" ]] && ((NOW - m < STALE_SECS)) && return 0
+    done < <(git -C "$wt" status --porcelain -z --untracked-files=all 2>/dev/null)
+    return 1
+}
+
+# archive_worktree <repo> <wt> <head> — commits WT's tracked edits and
+# untracked, non-ignored files on top of HEAD through a scratch index (the
+# worktree's own index and files stay untouched), points
+# refs/archive/worktrees/<name>-<stamp> at it, and prints that ref.
+archive_worktree() {
+    local repo="$1" wt="$2" head="$3" idx tree commit ref
+    idx="$(mktemp)"
+    ref="refs/archive/worktrees/$(basename "$wt")-$(date +%Y%m%d%H%M%S)"
+    if GIT_INDEX_FILE="$idx" git -C "$wt" read-tree "$head" &&
+        GIT_INDEX_FILE="$idx" git -C "$wt" add -A . &&
+        tree="$(GIT_INDEX_FILE="$idx" git -C "$wt" write-tree)" &&
+        commit="$(git -C "$wt" -c user.name=disk-hygiene -c user.email=disk-hygiene@localhost \
+            commit-tree "$tree" -p "$head" -m "disk-hygiene: archive of abandoned worktree $wt")" &&
+        git -C "$repo" update-ref "$ref" "$commit"; then
+        rm -f "$idx"
+        printf '%s\n' "$ref"
+        return 0
+    fi
+    rm -f "$idx"
+    return 1
+} 2>/dev/null
 
 # Parse `git worktree list --porcelain` into path|locked pairs, one per
 # worktree (skipping the first, which is the repo's primary checkout).
@@ -206,24 +273,43 @@ reap_repo_worktrees() {
     fi
 }
 
-# /tmp/claude-worktrees/* belongs to whichever repo each worktree was added
-# from, so git-worktree-list must be read per owning repo. Both repos this
-# machine uses AI-agent worktrees in are checked explicitly.
-reap_repo_worktrees "$DOTFILES_DIR" "/tmp/claude-worktrees/"
-reap_repo_worktrees "$DOTFILES_DIR" "/.claude/worktrees/"
-if [[ -d "$GLOVEBOX_DIR" ]]; then
-    reap_repo_worktrees "$GLOVEBOX_DIR" "/tmp/claude-worktrees/"
-    reap_repo_worktrees "$GLOVEBOX_DIR" "/.claude/worktrees/"
-fi
-
-if $DRY_RUN; then
-    log "dry run: skipping git worktree prune"
-else
-    git -C "$DOTFILES_DIR" worktree prune 2>/dev/null || true
-    if [[ -d "$GLOVEBOX_DIR" ]]; then
-        git -C "$GLOVEBOX_DIR" worktree prune 2>/dev/null || true
+# Every repo Claude Code has opened on this machine is a key of `projects` in
+# ~/.claude.json, so the sweep covers all of them, not just this repo and
+# agent-glovebox. /tmp/claude-worktrees/* belongs to whichever repo each
+# worktree was added from, so git-worktree-list is read per owning repo,
+# once per repo (several project paths can be worktrees of one repo).
+CLAUDE_JSON="${DISK_HYGIENE_CLAUDE_JSON:-$HOME/.claude.json}"
+candidate_repos() {
+    printf '%s\n' "$DOTFILES_DIR" "$GLOVEBOX_DIR"
+    if [[ -f "$CLAUDE_JSON" ]]; then
+        if command_exists jq; then
+            jq -r '(.projects // {}) | keys[]' "$CLAUDE_JSON" 2>/dev/null || true
+        else
+            log "jq not on PATH: sweeping only $DOTFILES_DIR and $GLOVEBOX_DIR" >&2
+        fi
     fi
-fi
+}
+
+SEEN_REPOS=""
+while IFS= read -r project; do
+    [[ -n "$project" && -d "$project" ]] || continue
+    # Most project paths (~, ~/Downloads) are no repo: git fails, and under
+    # pipefail + set -e a bare assignment would end the whole script there.
+    main="$(git -C "$project" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')" || continue
+    [[ -n "$main" && -d "$main" ]] || continue
+    # bash 3.2 (launchd's /bin/bash) has no associative arrays.
+    if printf '%s' "$SEEN_REPOS" | grep -Fxq -- "$main"; then
+        continue
+    fi
+    SEEN_REPOS="$SEEN_REPOS$main"$'\n'
+    reap_repo_worktrees "$main" "/tmp/claude-worktrees/"
+    reap_repo_worktrees "$main" "/.claude/worktrees/"
+    if $DRY_RUN; then
+        log "dry run: skipping git worktree prune in $main"
+    else
+        git -C "$main" worktree prune 2>/dev/null || true
+    fi
+done < <(candidate_repos)
 
 # ── Low-disk notification ───────────────────────────────────────────────────
 DISK_STATE="$(disk_space_health)"
