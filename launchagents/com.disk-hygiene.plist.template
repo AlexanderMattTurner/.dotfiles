@@ -27,6 +27,11 @@
         <string>__HOME__/.local/bin:__HOME__/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     </dict>
 
+    <!-- launchd starts jobs in /, which is read-only: pnpm writes a probe
+         file to its cwd and fails with EROFS (exit 226) there. -->
+    <key>WorkingDirectory</key>
+    <string>__HOME__</string>
+
     <key>StartCalendarInterval</key>
     <dict>
         <key>Weekday</key>
