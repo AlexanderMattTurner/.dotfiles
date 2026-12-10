@@ -259,13 +259,29 @@ a standing job rather than a standing doctor FAIL: `bin/disk-hygiene.bash`
 runs `uv cache prune`, `pnpm store prune`, `brew cleanup --prune=all`,
 `pre-commit gc`, and `limactl prune` (each only when its tool is on PATH,
 each failure logged and non-fatal), then reaps worktrees under
-`/tmp/claude-worktrees/*` and `*/.claude/worktrees/*` for this repo and
-`agent-glovebox` — removing one only when it is unlocked, clean (`git
-status --porcelain` empty), its `HEAD` is contained in a remote-tracking
-branch, and it is untouched for 7+ days — then alerts via `osascript` on
+`/tmp/claude-worktrees/*` and `*/.claude/worktrees/*` in every repo listed
+under `projects` in `~/.claude.json` (plus this repo and `agent-glovebox`)
+— once one is unlocked, holds no gitignored `.env`/`.envrc`, no populated
+submodule with work of its own, and neither its directory, its git HEAD,
+index or reflog, nor any changed file was touched for 7+ days. Ignored
+files a *tracked* `.gitignore` names (`.venv`, `node_modules`, caches) are
+build output and go with it; any other ignored file is a person's data —
+kept in the archive if under 1MiB in total, else the worktree stays. A
+worktree with uncommitted edits, untracked files, such data or a `HEAD` no
+remote branch holds is first archived as one commit under
+`refs/archive/worktrees/<id>-<stamp>` in its repo (create-only; restore
+with `git worktree add <dir> <ref>`), then force-removed; an archive that
+would hold a nested repo as a bare gitlink is refused. A LaunchAgent's
+`/bin/bash` cannot read `~/Downloads`, `~/Documents` or `~/Desktop` without
+Full Disk Access, so repos there are logged as skipped. Agents
+abandon edits routinely: by 2026-12-06, 79 stale worktrees in
+`agent-glovebox` held 55GiB, most kept by an earlier clean-only rule — and
+the agent was never installed, because the checkout sat on a deleted branch
+from before this job existed. It then alerts via `osascript` on
 `low`/`critical` free space. A weekly LaunchAgent
 (`launchagents/com.disk-hygiene.plist.template`, rendered by `setup.bash`
-like the tailscaled plist since its paths are per-user) runs it; `dotfiles
+like the tailscaled plist since its paths are per-user, with an explicit
+`PATH` because launchd's default reaches none of the prune tools) runs it; `dotfiles
 disk-hygiene --dry-run` runs it by hand. `limactl prune` here clears only
 unreferenced cache/template data, never an instance — the VM-is-not-garbage
 rule above still holds. `glovebox gc --schedule install` is a separate,
