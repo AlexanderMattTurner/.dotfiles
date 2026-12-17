@@ -392,6 +392,10 @@ if [ "$(uname)" = "Darwin" ]; then
     mkdir -p "$HOME/Library/Logs"
     if [ ! -f "$DISK_HYGIENE_PLIST_DEST" ] || ! cmp -s "$DISK_HYGIENE_PLIST_RENDERED" "$DISK_HYGIENE_PLIST_DEST"; then
         install -m 0644 "$DISK_HYGIENE_PLIST_RENDERED" "$DISK_HYGIENE_PLIST_DEST"
+        # launchd keeps the plist it loaded, so a changed one (e.g. a new
+        # PATH) only takes effect after a reload. Only on change: an
+        # unchanged re-run must not kill a prune that is mid-flight.
+        launchctl bootout "gui/$(id -u)/com.$USER.disk-hygiene" 2>/dev/null || true
     fi
     rm -f "$DISK_HYGIENE_PLIST_RENDERED"
     trap - EXIT
