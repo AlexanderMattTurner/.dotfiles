@@ -20,35 +20,23 @@ IS_MAC=false
 
 # shellcheck source=lib/retry.sh disable=SC1091
 source "$DOTFILES_DIR/bin/lib/retry.sh"
-# shellcheck source=lib/pnpm-pin.sh disable=SC1091
-source "$DOTFILES_DIR/bin/lib/pnpm-pin.sh"
 
-# Pinned versions for the uv-installed AI CLIs. These handle prompts and
-# API keys, so they're pinned like claude-code below instead of floating
-# at latest (supply-chain hygiene over freshness). Bump: edit the pin,
-# then `uv tool install --force '<pin>'` (or rerun this script on a
-# machine that doesn't have the tool yet).
+# Pinned versions for the AI CLIs. These handle prompts and API keys, so
+# they're pinned instead of floating at latest (supply-chain hygiene over
+# freshness). Bump: edit the pin, then rerun this script; for the uv tools
+# on a machine that already has them, run `uv tool install --force '<pin>'`.
+CLAUDE_CODE_PIN="@anthropic-ai/claude-code@2.1.353"
 AIDER_PIN="aider-chat==0.86.2"
 WUT_PIN="wut-cli==1.0.8"
 LLM_PIN="llm==0.31"
 
 # ── claude-code ─────────────────────────────────────────────────────────────
-# Pin to the version in agent-glovebox/package.json — the canonical pin that
-# glovebox's own setup.bash reads and tests/test_claude_code_version.py
-# enforces, so the guardrails are validated against exactly this claude-code.
-# Installing unpinned "latest" here would drift the CLI ahead of that tested
-# version. Fall back to unpinned only when the pin can't be read (subrepo not
-# cloned yet, or jq missing) so a partial bootstrap still installs something.
 if command_exists pnpm; then
-    cc_pkg="$DOTFILES_DIR/agent-glovebox/package.json"
-    if ! cc_spec="$(pnpm_pin_spec "$cc_pkg" "@anthropic-ai/claude-code")"; then
-        status_msg "WARN: could not read claude-code pin from $cc_pkg — installing latest"
-    fi
-    status_msg "Installing ${cc_spec} via pnpm..."
+    status_msg "Installing ${CLAUDE_CODE_PIN} via pnpm..."
     # Retry transient registry/network failures. A final failure is a WARN,
     # not an abort — setup.bash must still reach its closing doctor.bash
     # summary, which reports the missing claude command.
-    retry 3 10 pnpm add --global --reporter=append-only "$cc_spec" ||
+    retry 3 10 pnpm add --global --reporter=append-only "$CLAUDE_CODE_PIN" ||
         status_msg "WARN: claude-code install failed after 3 attempts — rerun bin/setup_llm.bash."
 
     CLAUDE_INSTALLER="$(pnpm root -g)/@anthropic-ai/claude-code/install.cjs"
