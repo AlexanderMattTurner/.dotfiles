@@ -20,6 +20,8 @@ apps/iterm2/com.googlecode.iterm2.plist
 __pycache__/
 .pytest_cache/
 .claude/worktrees
+# Independent clones of other repos that some machines keep inside this
+# checkout. This repo neither tracks nor reads them.
 agent-glovebox/
 agent-glovebox-classifier/
 .agents/
