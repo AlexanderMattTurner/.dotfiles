@@ -42,11 +42,10 @@ EOF
 done
 
 # REPO_DIR always resolves to this script's own checkout, for lib sourcing.
-# DOTFILES_DIR/GLOVEBOX_DIR are overridable so tests can point the reaper at
-# fixture repos instead of this machine's real dotfiles/glovebox checkouts.
+# DOTFILES_DIR is overridable so tests can point the reaper at a fixture
+# repo instead of this machine's real dotfiles checkout.
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DOTFILES_DIR="${DISK_HYGIENE_DOTFILES_DIR:-$REPO_DIR}"
-GLOVEBOX_DIR="${DISK_HYGIENE_GLOVEBOX_DIR:-$DOTFILES_DIR/agent-glovebox}"
 
 # shellcheck source=lib/disk-space.sh disable=SC1091
 source "$REPO_DIR/bin/lib/disk-space.sh"
@@ -193,7 +192,7 @@ reap_worktree() {
     fi
 
     # Every removal below passes --force, which deletes populated submodule
-    # checkouts — and `ignore = all` (dotfiles' agent-glovebox) hides their
+    # checkouts — and a .gitmodules `ignore = all` entry hides their
     # changes from the status above. The archive does not hold them either.
     if nested_checkout_holds_work "$wt"; then
         log "skip $label: a submodule checkout in it holds unpushed or uncommitted work"
@@ -383,18 +382,18 @@ reap_repo_worktrees() {
 }
 
 # Every repo Claude Code has opened on this machine is a key of `projects` in
-# ~/.claude.json, so the sweep covers all of them, not just this repo and
-# agent-glovebox. /tmp/claude-worktrees/* belongs to whichever repo each
+# ~/.claude.json, so the sweep covers all of them, agent-glovebox clones
+# included, wherever they live. /tmp/claude-worktrees/* belongs to whichever repo each
 # worktree was added from, so git-worktree-list is read per owning repo,
 # once per repo (several project paths can be worktrees of one repo).
 CLAUDE_JSON="${DISK_HYGIENE_CLAUDE_JSON:-$HOME/.claude.json}"
 candidate_repos() {
-    printf '%s\n' "$DOTFILES_DIR" "$GLOVEBOX_DIR"
+    printf '%s\n' "$DOTFILES_DIR"
     if [[ -f "$CLAUDE_JSON" ]]; then
         if command_exists jq; then
             jq -r '(.projects // {}) | keys[]' "$CLAUDE_JSON" 2>/dev/null || true
         else
-            log "jq not on PATH: sweeping only $DOTFILES_DIR and $GLOVEBOX_DIR" >&2
+            log "jq not on PATH: sweeping only $DOTFILES_DIR" >&2
         fi
     fi
 }

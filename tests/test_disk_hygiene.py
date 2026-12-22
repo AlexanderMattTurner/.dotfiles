@@ -139,7 +139,6 @@ def _run(
     tmp_path: Path,
     dotfiles_repo: Path,
     *,
-    glovebox_repo: Path | None = None,
     extra_args: tuple[str, ...] = (),
     stub_dir: Path | None = None,
     extra_env: dict[str, str] | None = None,
@@ -149,7 +148,6 @@ def _run(
         "PATH": path,
         "HOME": str(tmp_path / "home"),
         "DISK_HYGIENE_DOTFILES_DIR": str(dotfiles_repo),
-        "DISK_HYGIENE_GLOVEBOX_DIR": str(glovebox_repo or (tmp_path / "no-glovebox")),
         "DISK_SPACE_TARGET": str(tmp_path),
         **(extra_env or {}),
     }
@@ -287,16 +285,21 @@ def test_dry_run_removes_nothing(tmp_path: Path) -> None:
     assert "would remove" in result.stdout
 
 
-def test_both_repos_are_swept(tmp_path: Path) -> None:
-    """A stale worktree under agent-glovebox is reaped too, not just dotfiles."""
+def test_dotfiles_and_a_listed_repo_are_both_swept(tmp_path: Path) -> None:
+    """dotfiles is always swept, and a second repo, such as an agent-glovebox
+    clone, is swept through ~/.claude.json's projects list."""
     repo, _origin = _make_repo(tmp_path)
     gb_repo, _gb_origin = _make_repo(tmp_path / "gb-repo")
     wt_root = _wt_root(tmp_path)
     dotfiles_wt = _add_worktree(repo, wt_root, "d-clean-old")
     gb_wt_root = _gb_wt_root(tmp_path)
     gb_wt = _add_worktree(gb_repo, gb_wt_root, "g-clean-old")
+    claude_json = tmp_path / "claude.json"
+    claude_json.write_text(json.dumps({"projects": {str(gb_repo): {}}}))
 
-    result = _run(tmp_path, repo, glovebox_repo=gb_repo)
+    result = _run(
+        tmp_path, repo, extra_env={"DISK_HYGIENE_CLAUDE_JSON": str(claude_json)}
+    )
     assert result.returncode == 0, result.stderr
     assert not dotfiles_wt.exists()
     assert not gb_wt.exists()
@@ -304,8 +307,8 @@ def test_both_repos_are_swept(tmp_path: Path) -> None:
 
 def test_every_repo_in_claude_json_is_swept_once(tmp_path: Path) -> None:
     """System-wide: a repo Claude Code has opened is swept even though it is
-    neither dotfiles nor agent-glovebox, and two project paths in one repo
-    (its root and a subdirectory) sweep it once."""
+    not dotfiles, and two project paths in one repo (its root and a
+    subdirectory) sweep it once."""
     repo, _origin = _make_repo(tmp_path)
     other, _other_origin = _make_repo(tmp_path / "other")
     (other / "sub").mkdir()
