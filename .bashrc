@@ -19,8 +19,8 @@ elif [ -d /home/linuxbrew/.linuxbrew ]; then
     eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
 fi
 
-# Prepend ~/.local/bin so glovebox's wrappers win over any brew/pnpm-installed
-# claude.
+# Prepend ~/.local/bin so what installs there (claude's native binary, a dev
+# build's glovebox link) wins over brew/pnpm-installed copies.
 export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
 
 # SSOT for vars also exported by apps/fish/config.fish — see

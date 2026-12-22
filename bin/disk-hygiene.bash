@@ -6,7 +6,7 @@
 # free of 460GiB) and glovebox launches failed with ENOSPC. Hand cleanup that
 # day recovered ~8GiB from `pnpm store prune` (~2GiB), `limactl prune`
 # (~2GiB), and stale git worktrees left by AI agent sessions under
-# /tmp/claude-worktrees/* and agent-glovebox/.claude/worktrees/* (each
+# /tmp/claude-worktrees/* and an agent-glovebox clone's .claude/worktrees/* (each
 # holding ~0.9GiB of .venv/node_modules). See CLAUDE.md "Disk space" for why
 # the owner decided to move this from doctor naming prunes to a scheduled job
 # running them.

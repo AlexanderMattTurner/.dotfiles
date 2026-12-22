@@ -8,27 +8,25 @@ keeping `setup.bash`, `doctor.bash`, and CI honest with each other.
 - `setup.bash` — top-level installer; idempotent, supports `--link-only`.
   Always finishes by running `bin/doctor.bash` so the user sees a green
   health summary (or knows exactly what's still broken).
-- `agent-glovebox/` — the sandboxed-Claude subrepo
-  (`AlexanderMattTurner/agent-glovebox`), `.gitignore`d and
-  **user-managed**: this repo neither clones nor pins it. On a Mac,
-  `glovebox` is either Homebrew's release (`brew install
-  AlexanderMattTurner/tap/agent-glovebox`) or a build of its
-  `origin/main`: `agent-glovebox/dev-setup.sh` builds
+- glovebox — the sandboxed Claude session, from the separate
+  `AlexanderMattTurner/agent-glovebox` repo. This repo neither tracks,
+  clones, pins nor reads a checkout of it; a clone may live anywhere,
+  and `.gitignore` only keeps one inside this checkout out of
+  `git status`. On a Mac, `glovebox` is either Homebrew's release
+  (`brew install AlexanderMattTurner/tap/agent-glovebox`) or a build of
+  its `origin/main`: `dev-setup.sh` in the agent-glovebox repo builds
   it, stages it under `~/.local/share/glovebox-dev`, and links
   `~/.local/bin/glovebox` to it; rerun it to refresh. `doctor.bash`
-  checks that the checkout is present, that `glovebox` on PATH resolves
-  to one of those two installs, and FAILs on a dangling
-  `~/.local/bin/glovebox`.
+  checks that `glovebox` on PATH resolves to one of those two installs,
+  and FAILs on a dangling `~/.local/bin/glovebox`.
   Nothing else here wraps or dispatches into it, and nothing in
   `.claude/` symlinks into it.
 - `bin/setup_llm.bash` — AI tooling installer invoked from `setup.bash`:
   claude-code (pnpm), aider/llm/wut (uv), VSCodium + extensions,
-  llm-based commit-msg template hook. claude-code is pinned to the
-  version in `agent-glovebox/package.json` (the canonical pin glovebox's
-  own setup + `test_claude_code_version.py` enforce, read via
-  `bin/lib/pnpm-pin.sh`), not installed as unpinned `latest`.
-  The uv tools are pinned too (`AIDER_PIN`/`WUT_PIN`/`LLM_PIN` at the
-  top of the script — bump there).
+  llm-based commit-msg template hook. Every AI CLI is pinned, not
+  installed as unpinned `latest`: `CLAUDE_CODE_PIN`, `AIDER_PIN`,
+  `WUT_PIN` and `LLM_PIN` at the top of the script — bump there.
+  `CLAUDE_CODE_PIN` is independent of glovebox's own claude-code pin.
 - `bin/lib/safe_link.sh` — the only place that creates user-facing symlinks.
   Backs up real files to `~/.dotfiles-backup/<UTC-timestamp>/` before
   overwriting.
@@ -208,7 +206,7 @@ installable from the session by hand.
 
 ### Trusted infrastructure protection
 
-The AI safety monitor lives in `agent-glovebox/` and is that repo's
+The AI safety monitor lives in the agent-glovebox repo and is that repo's
 concern, not this one — it runs inside the sandbox glovebox starts, with
 its policy, audit log and keys outside the monitored model's reach. This
 repo ships no monitor hook and no hardening script; do not add one here.
@@ -247,7 +245,7 @@ it. Two different things eat the disk, and they need opposite responses:
   **stale AI-agent git worktrees** keep growing until something clears
   them — pnpm's store alone held 7.4GiB, of which 5.3GiB was unreferenced,
   and worktrees left under `/tmp/claude-worktrees/*` and
-  `agent-glovebox/.claude/worktrees/*` by ended sessions held ~0.9GiB each
+  an agent-glovebox clone's `.claude/worktrees/*` by ended sessions held ~0.9GiB each
   of `.venv`/`node_modules`. This *is* garbage.
 - **glovebox's lima kata VMs** are the bigger number (five `gb-kata*`
   instances reached 66GiB between them; one hit 33GiB while in `Broken`
@@ -264,7 +262,7 @@ runs `uv cache prune`, `pnpm store prune`, `brew cleanup --prune=all`,
 `pre-commit gc`, and `limactl prune` (each only when its tool is on PATH,
 each failure logged and non-fatal), then reaps worktrees under
 `/tmp/claude-worktrees/*` and `*/.claude/worktrees/*` in every repo listed
-under `projects` in `~/.claude.json` (plus this repo and `agent-glovebox`)
+under `projects` in `~/.claude.json` (plus this repo)
 — once one is unlocked, holds no gitignored `.env`/`.envrc`, no populated
 submodule with work of its own, and neither its directory, its git HEAD,
 index or reflog, nor any changed file was touched for 7+ days. Ignored

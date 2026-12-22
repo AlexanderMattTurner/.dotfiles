@@ -1,17 +1,17 @@
 version: 2
 
 # Claude Code ships two ways in this repo:
-#   * the CLI (@anthropic-ai/claude-code) — installed unpinned via
-#     `pnpm add --global` in bin/setup_llm.bash, so it's always latest and
-#     there's no manifest version for Dependabot to bump.
+#   * the CLI (@anthropic-ai/claude-code) — installed via `pnpm add --global`
+#     at CLAUDE_CODE_PIN in bin/setup_llm.bash. That pin is a shell variable,
+#     not a manifest entry, so Dependabot can't bump it; bump it by hand.
 #   * the GitHub Action (anthropics/claude-code-action) — pinned in the
 #     workflows, so Dependabot can watch it for new releases and (via
 #     dependabot-auto-merge.yaml) keep it current.
 #
 # The github-actions ecosystem is scoped to that action via `allow` so this
 # config stays focused on Claude Code updates. Docker isn't tracked: this repo
-# ships no Dockerfile, and the sandbox images live in the gitignored
-# agent-glovebox/ subrepo, which Dependabot can't resolve.
+# ships no Dockerfile. The sandbox images belong to the separate
+# agent-glovebox repo, not this one.
 updates:
   - package-ecosystem: github-actions
     directory: "/"
