@@ -119,29 +119,49 @@ if [[ $stale_count -eq 0 ]]; then
 fi
 
 # ── glovebox ────────────────────────────────────────────────────────────────
-# The sandboxed Claude session. The checkout is user-managed (glovebox owns
-# its own updates), so this repo only asserts that it is there and reachable —
-# it pins no ref.
+# The sandboxed Claude session. The checkout is user-managed and this repo pins
+# no ref. On a Mac, `glovebox` is either Homebrew's release or a build of
+# origin/main that agent-glovebox/dev-setup.sh stages under
+# ~/.local/share/glovebox-dev and links as ~/.local/bin/glovebox; rerunning that
+# script refreshes the build.
 section "glovebox"
 
 GB_DIR="$DOTFILES_DIR/agent-glovebox"
-GB_BIN="$GB_DIR/bin/glovebox"
-if [[ ! -d "$GB_DIR/.git" ]]; then
-    skip "glovebox checkout" "$GB_DIR not present (git clone https://github.com/AlexanderMattTurner/agent-glovebox, then bash agent-glovebox/setup.bash)"
-elif [[ ! -x "$GB_BIN" ]]; then
-    fail "glovebox wrapper" "$GB_BIN missing or not executable"
-else
+GB_DEV_INSTALL="$GB_DIR/dev-setup.sh"
+GB_DEV_DIR="$HOME/.local/share/glovebox-dev"
+GB_LINK="$HOME/.local/bin/glovebox"
+if [[ -d "$GB_DIR/.git" ]]; then
     pass "glovebox checkout"
-    gb_on_path="$(command -v glovebox 2>/dev/null || true)"
-    if [[ -z "$gb_on_path" ]]; then
-        fail "glovebox on PATH" "run: bash $GB_DIR/setup.bash (installs ~/.local/bin/glovebox)"
-    elif [[ "$(readlink "$gb_on_path" || echo "$gb_on_path")" != "$GB_BIN" ]]; then
-        fail "glovebox on PATH" "$gb_on_path does not resolve to $GB_BIN"
-    else
-        pass "glovebox on PATH"
-    fi
-    unset gb_on_path
+else
+    skip "glovebox checkout" "$GB_DIR not present (git clone https://github.com/AlexanderMattTurner/agent-glovebox $GB_DIR)"
 fi
+
+# A dangling link is skipped by PATH lookup, so it would otherwise go unseen
+# while an older Homebrew glovebox silently runs in its place.
+if [[ -L "$GB_LINK" && ! -e "$GB_LINK" ]]; then
+    fail "glovebox link" "$GB_LINK -> $(readlink "$GB_LINK") dangles (run: bash $GB_DEV_INSTALL, or rm $GB_LINK for Homebrew's release)"
+fi
+
+if gb_on_path="$(command -v glovebox)"; then
+    gb_resolved="$(realpath "$gb_on_path")"
+    gb_brew_prefix=""
+    if command -v brew >/dev/null; then
+        gb_brew_prefix="$(brew --prefix)"
+    fi
+    if [[ "$gb_resolved" == "$GB_DEV_DIR"/* ]]; then
+        pass "glovebox on PATH (build from dev-setup.sh)"
+    elif [[ -n "$gb_brew_prefix" && "$gb_resolved" == "$gb_brew_prefix/Cellar/agent-glovebox/"* ]]; then
+        pass "glovebox on PATH (Homebrew release)"
+    elif ! $IS_MAC; then
+        pass "glovebox on PATH"
+    else
+        fail "glovebox on PATH" "$gb_on_path resolves to $gb_resolved, neither $GB_DEV_DIR nor Homebrew's agent-glovebox (run: bash $GB_DEV_INSTALL)"
+    fi
+    unset gb_resolved gb_brew_prefix
+else
+    skip "glovebox on PATH" "not installed (bash $GB_DEV_INSTALL builds origin/main; brew install agent-glovebox gives the release)"
+fi
+unset gb_on_path
 
 # ── Required commands ───────────────────────────────────────────────────────
 section "Required commands"

@@ -10,11 +10,15 @@ keeping `setup.bash`, `doctor.bash`, and CI honest with each other.
   health summary (or knows exactly what's still broken).
 - `agent-glovebox/` — the sandboxed-Claude subrepo
   (`AlexanderMattTurner/agent-glovebox`), `.gitignore`d and
-  **user-managed**: this repo neither clones nor pins it. Clone it
-  yourself and run its own `setup.bash`, which installs
-  `~/.local/bin/glovebox` and owns Claude Code version updates and PATH
-  precedence from then on. `doctor.bash` only checks that the checkout
-  is present and that `glovebox` on PATH resolves into it.
+  **user-managed**: this repo neither clones nor pins it. On a Mac,
+  `glovebox` is either Homebrew's release (`brew install
+  AlexanderMattTurner/tap/agent-glovebox`) or a build of its
+  `origin/main`: `agent-glovebox/dev-setup.sh` builds
+  it, stages it under `~/.local/share/glovebox-dev`, and links
+  `~/.local/bin/glovebox` to it; rerun it to refresh. `doctor.bash`
+  checks that the checkout is present, that `glovebox` on PATH resolves
+  to one of those two installs, and FAILs on a dangling
+  `~/.local/bin/glovebox`.
   Nothing else here wraps or dispatches into it, and nothing in
   `.claude/` symlinks into it.
 - `bin/setup_llm.bash` — AI tooling installer invoked from `setup.bash`:
